@@ -2,6 +2,7 @@ import json
 import os
 import uuid
 from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict
@@ -13,6 +14,12 @@ from streamlit.errors import StreamlitSecretNotFoundError
 
 MODEL = "openai/gpt-4o-mini"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+LANGFUSE_SETTING_NAMES = (
+    "LANGFUSE_PUBLIC_KEY",
+    "LANGFUSE_SECRET_KEY",
+    "LANGFUSE_BASE_URL",
+    "LANGFUSE_HOST",
+)
 CHATS_DIR = Path(
     os.environ.get("CHAT_STORAGE_DIR", Path(__file__).parent / "chats")
 )
@@ -192,6 +199,44 @@ def get_api_key() -> str:
     except StreamlitSecretNotFoundError:
         secret_key = ""
     return secret_key
+
+
+def configure_langfuse() -> bool:
+    """Enable Langfuse tracing of OpenAI SDK calls when keys are configured.
+
+    Values already set in the environment win; otherwise they are copied from
+    Streamlit secrets so the Langfuse client can read them.
+    """
+    for name in LANGFUSE_SETTING_NAMES:
+        if os.environ.get(name):
+            continue
+        try:
+            value = str(st.secrets.get(name, "")).strip()
+        except StreamlitSecretNotFoundError:
+            value = ""
+        if value:
+            os.environ[name] = value
+    if not (
+        os.environ.get("LANGFUSE_PUBLIC_KEY")
+        and os.environ.get("LANGFUSE_SECRET_KEY")
+    ):
+        return False
+    # Importing this module patches the OpenAI SDK so every chat completion
+    # (streaming or not) is recorded as a Langfuse generation.
+    import langfuse.openai  # noqa: F401
+
+    return True
+
+
+def langfuse_trace_context(
+    enabled: bool, chat_id: str
+) -> AbstractContextManager[object]:
+    """Group traces from one chat into a single Langfuse session."""
+    if not enabled:
+        return nullcontext()
+    from langfuse import propagate_attributes
+
+    return propagate_attributes(session_id=chat_id, trace_name="chat-turn")
 
 
 def stream_response(
@@ -515,6 +560,7 @@ def main() -> None:
         },
         *recent_messages,
     ]
+    langfuse_enabled = configure_langfuse()
     client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
     request_payload = build_request_payload(
         request_messages,
@@ -529,7 +575,9 @@ def main() -> None:
     st.session_state.model_exchanges[active_chat_id] = exchange
     received_chunks: list[dict[str, object]] = []
 
-    with st.chat_message("assistant"):
+    with st.chat_message("assistant"), langfuse_trace_context(
+        langfuse_enabled, active_chat_id
+    ):
         try:
             if st.session_state.streaming:
                 answer = st.write_stream(
